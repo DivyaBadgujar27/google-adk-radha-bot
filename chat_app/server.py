@@ -95,6 +95,10 @@ class ChatRequest(BaseModel):
     message: str
 
 
+class RenameSessionRequest(BaseModel):
+    title: str
+
+
 @app.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -176,6 +180,20 @@ async def delete_session(session_id: str) -> dict[str, Any]:
     del history_store[session_id]
     _save_history(history_store)
     return {"deleted": session_id}
+
+
+@app.patch("/api/sessions/{session_id}")
+async def rename_session(session_id: str, req: RenameSessionRequest) -> dict[str, Any]:
+    record = history_store.get(session_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    title = req.title.strip()[:80]
+    if not title:
+        raise HTTPException(status_code=400, detail="Title cannot be empty")
+    record["title"] = title
+    record["updated_at"] = _now_iso()
+    _save_history(history_store)
+    return {"id": session_id, "title": title}
 
 
 def _sse_event(event: str, data: dict[str, Any]) -> str:
@@ -269,3 +287,4 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run(app, host="127.0.0.1", port=8001)
+
