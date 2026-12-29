@@ -3,4 +3,5 @@ __pycache__/
 *.py[cod]
 .env
 .adk/
+chat_app/chat_history.json
 
