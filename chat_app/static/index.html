@@ -1613,20 +1613,39 @@
       if (!SpeechRecognition) return showToast("Use Chrome or Edge for voice input");
       if (state.dictating && state.recognition) { state.recognition.stop(); return; }
       const rec = new SpeechRecognition();
-      rec.lang = "en-US"; rec.interimResults = true; rec.continuous = false;
+      rec.lang = "en-US"; rec.interimResults = true; rec.continuous = true;
       state.recognition = rec; state.dictating = true; micBtn.classList.add("mic-active");
-      const base = promptInput.value ? promptInput.value + " " : "";
+      const base = promptInput.value.trim() ? promptInput.value.trim() + " " : "";
       rec.onresult = (e) => {
-        let t = "";
-        for (let i = 0; i < e.results.length; i++) t += e.results[i][0].transcript;
-        promptInput.value = base + t; autoResize();
+        const parts = [];
+        for (let i = 0; i < e.results.length; i++) {
+          const piece = e.results[i][0].transcript.trim();
+          if (piece) parts.push(piece);
+        }
+        promptInput.value = base + parts.join(" ");
+        autoResize();
       };
       rec.onend = () => { state.dictating = false; micBtn.classList.remove("mic-active"); promptInput.focus(); };
-      rec.onerror = () => { state.dictating = false; micBtn.classList.remove("mic-active"); };
+      rec.onerror = (e) => {
+        if (e.error === "no-speech") return;
+        state.dictating = false;
+        micBtn.classList.remove("mic-active");
+        if (e.error && e.error !== "aborted") showToast(`Mic error: ${e.error}`);
+      };
       rec.start();
     });
 
     // ---------- Voice Call ----------
+    let callSilenceTimer = null;
+    let callListenToken = 0;
+    const CALL_SILENCE_MS = 2200;
+
+    function clearCallSilenceTimer() {
+      if (callSilenceTimer) {
+        clearTimeout(callSilenceTimer);
+        callSilenceTimer = null;
+      }
+    }
     function setVoiceState(mode, label, caption) {
       voiceOverlay.className = "voice-overlay open " + mode;
       voiceState.textContent = label;
@@ -1641,6 +1660,8 @@
     }
     function endVoiceCall() {
       state.callActive = false;
+      callListenToken++;
+      clearCallSilenceTimer();
       voiceOverlay.className = "voice-overlay";
       window.speechSynthesis?.cancel();
       try { state.recognition?.abort(); } catch {}
@@ -1648,27 +1669,64 @@
     }
     function startCallListening() {
       if (!state.callActive || state.callMuted || state.isStreaming) return;
+      clearCallSilenceTimer();
+      const myToken = ++callListenToken;
       const rec = new SpeechRecognition();
-      rec.lang = "en-US"; rec.interimResults = true; rec.continuous = false;
+      rec.lang = "en-US"; rec.interimResults = true; rec.continuous = true;
       state.recognition = rec;
+
       let finalT = "";
-      setVoiceState("listening", "Listening…", "Go ahead, I'm listening.");
+      let lastTranscript = "";
+      let submitted = false;
+
+      const submitSpoken = () => {
+        if (submitted || myToken !== callListenToken || !state.callActive || state.callMuted) return;
+        const spoken = lastTranscript.trim();
+        if (!spoken) return;
+        submitted = true;
+        clearCallSilenceTimer();
+        try { rec.stop(); } catch {}
+        sendMessage(spoken, { fromVoiceCall: true });
+      };
+
+      const resetSilenceTimer = () => {
+        clearCallSilenceTimer();
+        if (lastTranscript.trim()) {
+          callSilenceTimer = setTimeout(submitSpoken, CALL_SILENCE_MS);
+        }
+      };
+
+      setVoiceState("listening", "Listening…", "Go ahead, speak your full question.");
       rec.onresult = (e) => {
+        if (myToken !== callListenToken) return;
         let interim = "";
         for (let i = e.resultIndex; i < e.results.length; i++) {
-          const piece = e.results[i][0].transcript;
-          if (e.results[i].isFinal) finalT += piece; else interim += piece;
+          const piece = e.results[i][0].transcript.trim();
+          if (!piece) continue;
+          if (e.results[i].isFinal) finalT = (finalT + " " + piece).trim();
+          else interim = (interim + " " + piece).trim();
         }
-        voiceCaption.textContent = (finalT + interim).trim() || "Listening…";
+        lastTranscript = (finalT + " " + interim).trim();
+        voiceCaption.textContent = lastTranscript || "Listening…";
+        resetSilenceTimer();
       };
       rec.onend = () => {
-        if (!state.callActive || state.callMuted) return;
-        const spoken = finalT.trim();
-        if (spoken) sendMessage(spoken, { fromVoiceCall: true });
-        else setTimeout(() => state.callActive && !state.callMuted && startCallListening(), 250);
+        if (myToken !== callListenToken || !state.callActive || state.callMuted || submitted) return;
+        clearCallSilenceTimer();
+        const spoken = lastTranscript.trim();
+        if (spoken) {
+          submitted = true;
+          sendMessage(spoken, { fromVoiceCall: true });
+        } else {
+          setTimeout(() => {
+            if (myToken === callListenToken && state.callActive && !state.callMuted) startCallListening();
+          }, 250);
+        }
       };
       rec.onerror = (e) => {
-        if (state.callActive && e.error !== "no-speech") {
+        if (myToken !== callListenToken) return;
+        if (state.callActive && e.error !== "no-speech" && e.error !== "aborted") {
+          clearCallSilenceTimer();
           setVoiceState("", `Mic paused (${e.error})`, "Click Mute/Unmute to retry.");
         }
       };
@@ -1690,6 +1748,8 @@
     $("startCallBtn").addEventListener("click", openVoiceCall);
     $("voiceEndBtn").addEventListener("click", endVoiceCall);
     $("voiceInterruptBtn").addEventListener("click", () => {
+      callListenToken++;
+      clearCallSilenceTimer();
       window.speechSynthesis?.cancel();
       try { state.recognition?.abort(); } catch {}
       startCallListening();
@@ -1698,6 +1758,8 @@
       state.callMuted = !state.callMuted;
       voiceMuteBtn.classList.toggle("muted", state.callMuted);
       if (state.callMuted) {
+        callListenToken++;
+        clearCallSilenceTimer();
         window.speechSynthesis?.cancel();
         try { state.recognition?.abort(); } catch {}
         setVoiceState("", "Muted", "Microphone is muted.");
